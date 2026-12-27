@@ -1,0 +1,176 @@
+name: Build levipack
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write files
+        run: |
+          mkdir -p src
+          cat > src/fakefps.cpp <<'CPP'
+          // Cosmetic fake FPS counter: shows a number drifting between 400 and 450.
+          #include <EGL/egl.h>
+          #include <GLES2/gl2.h>
+          #include <android/log.h>
+          #include <elf.h>
+          #include <link.h>
+          #include <pthread.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+          #include <cstdlib>
+          #include <cstring>
+          #include <ctime>
+
+          #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "FakeFPS", __VA_ARGS__)
+
+          static EGLBoolean (*realSwap)(EGLDisplay, EGLSurface) = nullptr;
+
+          static void rect(int x, int y, int w, int h) {
+              glScissor(x, y, w, h);
+              glClear(GL_COLOR_BUFFER_BIT);
+          }
+
+          // Seven-segment glyph; (x, y) is the bottom-left corner
+          static void glyph(int bits, int x, int y, int u) {
+              int w = 4 * u, h = 4 * u;  // h is half the glyph height
+              if (bits & 1)  rect(x, y + 2 * h - u, w, u);    // top
+              if (bits & 2)  rect(x + w - u, y + h, u, h);    // upper right
+              if (bits & 4)  rect(x + w - u, y, u, h);        // lower right
+              if (bits & 8)  rect(x, y, w, u);                // bottom
+              if (bits & 16) rect(x, y, u, h);                // lower left
+              if (bits & 32) rect(x, y + h, u, h);            // upper left
+              if (bits & 64) rect(x, y + h - u / 2, w, u);    // middle
+          }
+
+          static int fakeFps() {
+              static int value = 425;
+              static long long last = 0;
+              timespec t{};
+              clock_gettime(CLOCK_MONOTONIC, &t);
+              long long now = t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+              if (now - last > 200) {
+                  last = now;
+                  value += rand() % 17 - 8;
+                  if (value < 400) value = 400;
+                  if (value > 450) value = 450;
+              }
+              return value;
+          }
+
+          static void draw(int height) {
+              static const int digits[] = {63, 6, 91, 79, 102, 109, 125, 7, 127, 111};
+              GLint box[4], framebuffer;
+              GLfloat color[4];
+              GLboolean mask[4];
+              GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+              glGetIntegerv(GL_SCISSOR_BOX, box);
+              glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+              glGetFloatv(GL_COLOR_CLEAR_VALUE, color);
+              glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+
+              glBindFramebuffer(GL_FRAMEBUFFER, 0);
+              glEnable(GL_SCISSOR_TEST);
+              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+              int u = height / 240 > 2 ? height / 240 : 2;
+              int x = 20 * u, y = height - 20 * u;
+              int fps = fakeFps();
+              const int text[] = {113, 115, 109, 0,
+                                  digits[fps / 100], digits[fps / 10 % 10], digits[fps % 10]};
+              glClearColor(0, 0, 0, 1);
+              rect(x - 2 * u, y - 2 * u, 7 * 6 * u + 2 * u, 12 * u);
+              glClearColor(1, 1, 1, 1);
+              for (int i = 0; i < 7; i++) glyph(text[i], x + i * 6 * u, y, u);
+
+              glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+              glScissor(box[0], box[1], box[2], box[3]);
+              glClearColor(color[0], color[1], color[2], color[3]);
+              glColorMask(mask[0], mask[1], mask[2], mask[3]);
+              if (!scissor) glDisable(GL_SCISSOR_TEST);
+          }
+
+          static EGLBoolean hookedSwap(EGLDisplay display, EGLSurface surface) {
+              EGLint height = 0;
+              if (eglQuerySurface(display, surface, EGL_HEIGHT, &height) && height > 0) draw(height);
+              return realSwap(display, surface);
+          }
+
+          // Redirect Minecraft's imported eglSwapBuffers to our function
+          static int patch(dl_phdr_info* info, size_t, void* done) {
+              if (!info->dlpi_name || !strstr(info->dlpi_name, "libminecraftpe.so")) return 0;
+              ElfW(Addr) base = info->dlpi_addr;
+              const ElfW(Dyn)* dyn = nullptr;
+              for (int i = 0; i < info->dlpi_phnum; i++)
+                  if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+                      dyn = reinterpret_cast<const ElfW(Dyn)*>(base + info->dlpi_phdr[i].p_vaddr);
+              if (!dyn) return 0;
+
+              const char* strings = nullptr;
+              const ElfW(Sym)* symbols = nullptr;
+              const ElfW(Rela)* tables[2] = {nullptr, nullptr};
+              size_t sizes[2] = {0, 0};
+              for (; dyn->d_tag != DT_NULL; dyn++) {
+                  ElfW(Addr) p = base + dyn->d_un.d_ptr;
+                  if (dyn->d_tag == DT_STRTAB) strings = reinterpret_cast<const char*>(p);
+                  if (dyn->d_tag == DT_SYMTAB) symbols = reinterpret_cast<const ElfW(Sym)*>(p);
+                  if (dyn->d_tag == DT_JMPREL) tables[0] = reinterpret_cast<const ElfW(Rela)*>(p);
+                  if (dyn->d_tag == DT_PLTRELSZ) sizes[0] = dyn->d_un.d_val;
+                  if (dyn->d_tag == DT_RELA) tables[1] = reinterpret_cast<const ElfW(Rela)*>(p);
+                  if (dyn->d_tag == DT_RELASZ) sizes[1] = dyn->d_un.d_val;
+              }
+              if (!strings || !symbols) return 0;
+
+              long page = sysconf(_SC_PAGESIZE);
+              for (int t = 0; t < 2; t++) {
+                  if (!tables[t]) continue;
+                  for (size_t i = 0; i < sizes[t] / sizeof(ElfW(Rela)); i++) {
+                      size_t index = ELF64_R_SYM(tables[t][i].r_info);
+                      if (!index || strcmp(strings + symbols[index].st_name, "eglSwapBuffers")) continue;
+                      void** slot = reinterpret_cast<void**>(base + tables[t][i].r_offset);
+                      void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(slot) & ~(page - 1));
+                      if (mprotect(start, page, PROT_READ | PROT_WRITE)) continue;
+                      realSwap = reinterpret_cast<decltype(realSwap)>(*slot);
+                      *slot = reinterpret_cast<void*>(hookedSwap);
+                      *static_cast<bool*>(done) = true;
+                  }
+              }
+              return 0;
+          }
+
+          static void* waitForGame(void*) {
+              bool done = false;
+              for (int i = 0; i < 600 && !done; i++) {
+                  dl_iterate_phdr(patch, &done);
+                  if (!done) usleep(100000);
+              }
+              LOG(done ? "Hooked eglSwapBuffers" : "Could not hook eglSwapBuffers");
+              return nullptr;
+          }
+
+          __attribute__((constructor)) static void start() {
+              pthread_t thread;
+              if (!pthread_create(&thread, nullptr, waitForGame, nullptr)) pthread_detach(thread);
+          }
+          CPP
+          cat > manifest.json <<'JSON'
+          {
+            "type": "preload-native",
+            "name": "Fake FPS",
+            "author": "Goldkind",
+            "description": "Cosmetic FPS counter showing 400 to 450",
+            "version": "1.0.0",
+            "entry": "libfakefps.so"
+          }
+          JSON
+      - name: Compile
+        run: |
+          CXX="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
+          "$CXX" -shared -fPIC -O2 -std=c++17 -static-libstdc++ -Wl,-z,max-page-size=16384 \
+            src/fakefps.cpp -o libfakefps.so -llog -lEGL -lGLESv2
+      - name: Package
+        run: zip FakeFPS.levipack manifest.json libfakefps.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FakeFPS
+          path: FakeFPS.levipack
+          
