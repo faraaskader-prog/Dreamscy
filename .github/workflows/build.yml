@@ -72,8 +72,8 @@ jobs:
               glEnable(GL_SCISSOR_TEST);
               glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
-              int u = height / 240 > 2 ? height / 240 : 2;
-              int x = 20 * u, y = height - 20 * u;
+              int u = height / 480 > 1 ? height / 480 : 1;
+              int x = 3 * u, y = height - 11 * u;
               int fps = fakeFps();
               const int text[] = {113, 115, 109, 0,
                                   digits[fps / 100], digits[fps / 10 % 10], digits[fps % 10]};
